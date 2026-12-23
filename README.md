@@ -1,4 +1,6 @@
-# PhoneCam
+<p align="center">
+  <img src="assets/phonecam-banner.svg" alt="PhoneCam — Your phone. Your webcam." width="520">
+</p>
 
 **Turn your Android phone into a watermark-free, low-latency USB & Wi-Fi virtual webcam for Linux (`v4l2loopback`) and Windows (DirectShow) — coexisting side-by-side with OBS Virtual Camera.**
 
