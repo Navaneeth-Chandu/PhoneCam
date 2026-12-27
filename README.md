@@ -39,7 +39,7 @@ Built with Android `Camera2` + lightweight C/C++ virtual camera receivers (`ffmp
 ### Linux
 
 ```bash
-git clone https://github.com/Navaneeth-hacker/PhoneCam.git
+git clone https://github.com/Navaneeth-Chandu/PhoneCam.git
 cd PhoneCam
 chmod +x setup.sh start.sh
 ./setup.sh                # or: ./setup.sh 192.0.0.2:47470
@@ -54,7 +54,7 @@ systemctl --user enable --now phonecam.service
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/Navaneeth-hacker/PhoneCam.git
+git clone https://github.com/Navaneeth-Chandu/PhoneCam.git
 cd PhoneCam
 powershell -ExecutionPolicy Bypass -File .\windows\setup.ps1
 # or with saved Wi-Fi fallback target:
