@@ -8,12 +8,15 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -39,6 +42,7 @@ class StreamServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val clients = CopyOnWriteArrayList<ClientSession>()
+    private val activeConnections = AtomicInteger(0)
     @Volatile
     private var cachedSpsPps: ByteArray? = null
 
@@ -61,7 +65,21 @@ class StreamServer(
                     }
                     sock.tcpNoDelay = true
                     sock.soTimeout = 15_000
-                    Thread({ handleSocket(sock) }, "PhoneCam-Client").start()
+                    if (activeConnections.incrementAndGet() > MAX_CONNECTIONS) {
+                        activeConnections.decrementAndGet()
+                        try {
+                            sendSimpleStatus(sock, "503 Service Unavailable")
+                            sock.close()
+                        } catch (_: Exception) {}
+                        continue
+                    }
+                    Thread({
+                        try {
+                            handleSocket(sock)
+                        } finally {
+                            activeConnections.decrementAndGet()
+                        }
+                    }, "PhoneCam-Client").start()
                 }
             } catch (_: Exception) {
             } finally {
@@ -124,20 +142,47 @@ class StreamServer(
     private fun handleSocket(sock: Socket) {
         try {
             val ins = BufferedInputStream(sock.getInputStream())
-            val reqLine = readLine(ins) ?: run {
+            val reqLine = readBoundedLine(ins, MAX_REQUEST_LINE_BYTES)
+            if (reqLine == null) {
                 sock.close()
                 return
             }
+            if (reqLine.length >= MAX_REQUEST_LINE_BYTES) {
+                sendSimpleStatus(sock, "414 URI Too Long")
+                sock.close()
+                return
+            }
+            val headers = LinkedHashMap<String, String>()
+            var headerCount = 0
             while (true) {
-                val line = readLine(ins) ?: break
+                val line = readBoundedLine(ins, MAX_HEADER_LINE_BYTES) ?: break
                 if (line.isEmpty()) break
+                headerCount++
+                if (headerCount > MAX_HEADERS || line.length >= MAX_HEADER_LINE_BYTES) {
+                    sendSimpleStatus(sock, "431 Request Header Fields Too Large")
+                    sock.close()
+                    return
+                }
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                    val value = line.substring(colon + 1).trim()
+                    if (key !in headers) headers[key] = value
+                }
             }
 
-            val parts = reqLine.split(' ')
-            val target = if (parts.size >= 2) parts[1] else "/"
-            val qIdx = target.indexOf('?')
-            val path = if (qIdx >= 0) target.substring(0, qIdx) else target
-            val query = if (qIdx >= 0) target.substring(qIdx + 1) else ""
+            val parsed = parseRequestLine(reqLine)
+            if (parsed == null) {
+                sendSimpleStatus(sock, "400 Bad Request")
+                sock.close()
+                return
+            }
+            val (method, path, query) = parsed
+            if (method != "GET" && method != "HEAD") {
+                sendSimpleStatus(sock, "405 Method Not Allowed")
+                sock.close()
+                return
+            }
 
             when (path) {
                 "/stream" -> streamClient(sock, binary = true)
@@ -147,7 +192,12 @@ class StreamServer(
                     sock.close()
                 }
                 "/cmd" -> {
-                    applyCommand(parseQuery(query))
+                    if (!isAllowedSameOrigin(headers)) {
+                        sendSimpleStatus(sock, "403 Forbidden")
+                        sock.close()
+                        return
+                    }
+                    applyCommand(parseQueryParams(query))
                     sendJson(sock, buildStatusJson())
                     sock.close()
                 }
@@ -166,6 +216,11 @@ class StreamServer(
     }
 
     private fun streamClient(sock: Socket, binary: Boolean) {
+        if (clients.size >= MAX_STREAM_CLIENTS) {
+            sendSimpleStatus(sock, "503 Service Unavailable")
+            sock.close()
+            return
+        }
         sock.soTimeout = 0
         val out = BufferedOutputStream(sock.getOutputStream(), 256 * 1024)
         if (binary) {
@@ -173,6 +228,7 @@ class StreamServer(
                 (
                     "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: application/octet-stream\r\n" +
+                        "X-Content-Type-Options: nosniff\r\n" +
                         "Cache-Control: no-cache\r\n" +
                         "Connection: close\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
@@ -182,6 +238,7 @@ class StreamServer(
                 (
                     "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: multipart/x-mixed-replace; boundary=phonecamframe\r\n" +
+                        "X-Content-Type-Options: nosniff\r\n" +
                         "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
                         "Connection: close\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
@@ -364,27 +421,17 @@ class StreamServer(
         onRemoteUiRefresh()
     }
 
-    private fun parseQuery(query: String): Map<String, String> {
-        if (query.isEmpty()) return emptyMap()
-        val map = LinkedHashMap<String, String>()
-        for (pair in query.split('&')) {
-            val eq = pair.indexOf('=')
-            if (eq > 0) {
-                val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
-                map[k] = v
-            }
-        }
-        return map
-    }
-
-    private fun readLine(ins: BufferedInputStream): String? {
+    private fun readBoundedLine(ins: BufferedInputStream, maxBytes: Int): String? {
         val sb = StringBuilder()
-        while (true) {
+        var count = 0
+        while (count < maxBytes) {
             val b = ins.read()
             if (b == -1) return if (sb.isEmpty()) null else sb.toString()
             if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b != '\r'.code) {
+                sb.append(b.toChar())
+                count++
+            }
         }
         return sb.toString()
     }
@@ -395,6 +442,9 @@ class StreamServer(
             "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: application/json\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "X-Frame-Options: DENY\r\n" +
+                "Referrer-Policy: no-referrer\r\n" +
                 "Cache-Control: no-cache\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.US_ASCII)
@@ -411,6 +461,10 @@ class StreamServer(
             "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: text/html; charset=utf-8\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
+                "Content-Security-Policy: default-src 'none'; img-src 'self'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "X-Frame-Options: DENY\r\n" +
+                "Referrer-Policy: no-referrer\r\n" +
                 "Cache-Control: no-cache\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.US_ASCII)
@@ -421,11 +475,22 @@ class StreamServer(
         }
     }
 
-    private fun sendNotFound(sock: Socket) {
+    private fun sendSimpleStatus(sock: Socket, status: String) {
         sock.getOutputStream().apply {
-            write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            write(
+                (
+                    "HTTP/1.1 $status\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "X-Content-Type-Options: nosniff\r\n" +
+                        "Connection: close\r\n\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+            )
             flush()
         }
+    }
+
+    private fun sendNotFound(sock: Socket) {
+        sendSimpleStatus(sock, "404 Not Found")
     }
 
     private class ClientSession(
@@ -526,7 +591,71 @@ class StreamServer(
         }
     }
 
-    private companion object {
+    internal companion object {
+        const val MAX_CONNECTIONS = 16
+        const val MAX_STREAM_CLIENTS = 6
+        const val MAX_REQUEST_LINE_BYTES = 4096
+        const val MAX_HEADER_LINE_BYTES = 4096
+        const val MAX_HEADERS = 64
+        const val MAX_QUERY_PARAMS = 32
+
+        internal fun parseRequestLine(reqLine: String): Triple<String, String, String>? {
+            val parts = reqLine.split(' ')
+            if (parts.size < 2 || parts.size > 3) return null
+            val method = parts[0].trim().uppercase(Locale.US)
+            val target = parts[1].trim()
+            if (method.isEmpty() || !target.startsWith("/")) return null
+            val qIdx = target.indexOf('?')
+            val path = if (qIdx >= 0) target.substring(0, qIdx) else target
+            val query = if (qIdx >= 0) target.substring(qIdx + 1) else ""
+            return Triple(method, path, query)
+        }
+
+        internal fun parseQueryParams(query: String): Map<String, String> {
+            if (query.isEmpty()) return emptyMap()
+            val map = LinkedHashMap<String, String>()
+            for (pair in query.split('&')) {
+                if (map.size >= MAX_QUERY_PARAMS) break
+                val eq = pair.indexOf('=')
+                if (eq > 0 && eq < pair.length - 1) {
+                    try {
+                        val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+                        val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                        if (k.length <= 64 && v.length <= 256) {
+                            map[k] = v
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        // Ignore malformed percent-encoding.
+                    }
+                }
+            }
+            return map
+        }
+
+        internal fun isAllowedSameOrigin(headers: Map<String, String>): Boolean {
+            val fetchSite = headers["sec-fetch-site"]?.lowercase(Locale.US)
+            if (fetchSite != null && fetchSite != "same-origin" && fetchSite != "none") {
+                return false
+            }
+            val origin = headers["origin"] ?: return true
+            val host = headers["host"]?.lowercase(Locale.US) ?: return false
+            return try {
+                val uri = URI(origin)
+                val originHost = uri.host?.lowercase(Locale.US) ?: return false
+                val hostOnly = host.substringBeforeLast(':').trim('[', ']')
+                val originHostClean = originHost.trim('[', ']')
+                val expectedPort = if (uri.port != -1) uri.port else if (uri.scheme == "https") 443 else 80
+                val hostPort = host.substringAfterLast(':', "").toIntOrNull()
+                if (host.contains(':') && !host.endsWith(']') && hostPort != null) {
+                    originHostClean == hostOnly && expectedPort == hostPort
+                } else {
+                    originHostClean == hostOnly
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         const val WEB_UI_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
