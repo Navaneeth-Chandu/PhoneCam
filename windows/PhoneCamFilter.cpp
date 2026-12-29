@@ -466,7 +466,7 @@ public:
 
     bool EnsureOpen(bool force_now) {
         if (hdr_) {
-            if (hdr_->magic != PHONECAM_SHM_MAGIC || hdr_->version != PHONECAM_SHM_VERSION ||
+            if (!phonecam_shm_header_valid(hdr_) ||
                 InterlockedCompareExchange(&hdr_->receiver_alive, 0, 0) == 0) {
                 Close();
             } else {
@@ -484,7 +484,7 @@ public:
         if (!hMap) return false;
 
         PhoneCamShmHeader *hdr = (PhoneCamShmHeader *)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
-        if (!hdr || hdr->magic != PHONECAM_SHM_MAGIC || hdr->version != PHONECAM_SHM_VERSION ||
+        if (!phonecam_shm_header_valid(hdr) ||
             InterlockedCompareExchange(&hdr->receiver_alive, 0, 0) == 0) {
             if (hdr) UnmapViewOfFile(hdr);
             CloseHandle(hMap);
@@ -552,7 +552,7 @@ public:
                 continue;
             }
             size_t bytes = (size_t)w * (size_t)h * 3u / 2u;
-            if (bytes > scratch_cap || bytes > hdr_->slot_bytes) {
+            if (!phonecam_shm_header_valid(hdr_) || bytes > scratch_cap || bytes > PHONECAM_SLOT_BYTES) {
                 return ReadError;
             }
             const uint8_t *src = phonecam_shm_slot(hdr_, (uint32_t)slot);

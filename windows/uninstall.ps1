@@ -42,8 +42,14 @@ Remove-Item -Recurse -Force -Path '$vcamDirEsc' -ErrorAction SilentlyContinue
         Invoke-Expression $unregScript
     } else {
         Write-Host "Requesting Administrator approval to unregister PhoneCamFilter.dll..."
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($unregScript))
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded -Verb RunAs -Wait | Out-Null
+        # Write a plain temporary script instead of passing Base64 -EncodedCommand (avoids AV heuristics).
+        $tmpScript = Join-Path $env:TEMP ("phonecam-unreg-" + [guid]::NewGuid().ToString("N") + ".ps1")
+        Set-Content -Path $tmpScript -Value $unregScript -Encoding UTF8
+        try {
+            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "`"$tmpScript`"" -Verb RunAs -Wait | Out-Null
+        } finally {
+            Remove-Item -Path $tmpScript -Force -ErrorAction SilentlyContinue
+        }
     }
     Write-Host "Unregistered PhoneCam virtual camera."
 }

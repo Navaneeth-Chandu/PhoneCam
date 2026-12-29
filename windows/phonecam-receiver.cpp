@@ -218,23 +218,22 @@ static int start_decoder(decoder_t *dec, PhoneCamShmHeader *shm, HANDLE shm_even
     stop_decoder(dec);
 
     char vf[512] = "";
-    if (rot == 90) strcat(vf, "transpose=1,");
-    else if (rot == 180) strcat(vf, "hflip,vflip,");
-    else if (rot == 270) strcat(vf, "transpose=2,");
-    if (mirror) strcat(vf, "hflip,");
+    size_t vf_len = 0;
+    if (rot == 90) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "transpose=1,");
+    else if (rot == 180) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "hflip,vflip,");
+    else if (rot == 270) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "transpose=2,");
+    if (mirror && vf_len < sizeof(vf)) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "hflip,");
 
     int eff_w = (rot == 90 || rot == 270) ? in_h : in_w;
     int eff_h = (rot == 90 || rot == 270) ? in_w : in_h;
     int need_vf = (rot != 0 || mirror != 0 || eff_w != out_w || eff_h != out_h);
-    if (eff_w != out_w || eff_h != out_h) {
-        char tail[256];
-        snprintf(tail, sizeof(tail),
+    if ((eff_w != out_w || eff_h != out_h) && vf_len < sizeof(vf)) {
+        snprintf(vf + vf_len, sizeof(vf) - vf_len,
                  "scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
                  "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
                  out_w, out_h, out_w, out_h);
-        strcat(vf, tail);
-    } else if (need_vf) {
-        strcat(vf, "format=yuv420p");
+    } else if (need_vf && vf_len < sizeof(vf)) {
+        snprintf(vf + vf_len, sizeof(vf) - vf_len, "format=yuv420p");
     }
 
     const wchar_t *ffmpeg_env = _wgetenv(L"PHONECAM_FFMPEG");
@@ -416,8 +415,13 @@ static SOCKET connect_tcp(const char *host, int port) {
 static void request_sync_frame(const char *host, int port) {
     SOCKET s = connect_tcp(host, port);
     if (s == INVALID_SOCKET) return;
-    const char *req = "GET /cmd?sync=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    (void)sock_write_exact(s, req, strlen(req));
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "GET /cmd?sync=1 HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                     host, port);
+    if (n > 0 && (size_t)n < sizeof(req)) {
+        (void)sock_write_exact(s, req, (size_t)n);
+    }
     closesocket(s);
 }
 
@@ -503,6 +507,10 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    /* Harden DLL and SearchPath lookup against current-directory hijacking. */
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
+
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
@@ -537,6 +545,11 @@ int main(int argc, char **argv) {
         fixed_h = 0;
     }
 
+    if (port < 1 || port > 65535) {
+        fprintf(stderr, "Invalid port: %d (must be 1-65535)\n", port);
+        return 1;
+    }
+
     HANDLE hRecvMutex = CreateMutexW(NULL, TRUE, L"Local\\PhoneCamReceiverMutex");
     if (hRecvMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         fprintf(stderr, "PhoneCam receiver is already running.\n");
@@ -552,15 +565,21 @@ int main(int argc, char **argv) {
 
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 
-    SECURITY_ATTRIBUTES sa;
-    SECURITY_ATTRIBUTES *psa = phonecam_create_permissive_sa(&sa) ? &sa : NULL;
+    SECURITY_ATTRIBUTES shm_sa;
+    SECURITY_ATTRIBUTES *pshm_sa = phonecam_create_user_sa(&shm_sa, FALSE) ? &shm_sa : NULL;
+    if (!pshm_sa) {
+        fprintf(stderr, "Failed to build shared-memory security descriptor (%lu).\n",
+                (unsigned long)GetLastError());
+        WSACleanup();
+        return 1;
+    }
 
     HANDLE hMap = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
+        INVALID_HANDLE_VALUE, pshm_sa, PAGE_READWRITE,
         0, PHONECAM_TOTAL_SHM_BYTES, PHONECAM_SHM_NAME);
+    phonecam_free_sa(&shm_sa);
     if (!hMap) {
         fprintf(stderr, "Failed to create shared memory (%lu).\n", (unsigned long)GetLastError());
-        phonecam_free_sa(&sa);
         WSACleanup();
         return 1;
     }
@@ -569,7 +588,6 @@ int main(int argc, char **argv) {
     if (!shm) {
         fprintf(stderr, "Failed to map shared memory (%lu).\n", (unsigned long)GetLastError());
         CloseHandle(hMap);
-        phonecam_free_sa(&sa);
         WSACleanup();
         return 1;
     }
@@ -588,8 +606,10 @@ int main(int argc, char **argv) {
     phonecam_memory_barrier();
     InterlockedExchange(&shm->receiver_alive, 1);
 
-    HANDLE shm_event = CreateEventW(psa, FALSE, FALSE, PHONECAM_EVENT_NAME);
-    phonecam_free_sa(&sa);
+    SECURITY_ATTRIBUTES ev_sa;
+    SECURITY_ATTRIBUTES *pev_sa = phonecam_create_user_sa(&ev_sa, TRUE) ? &ev_sa : NULL;
+    HANDLE shm_event = CreateEventW(pev_sa, FALSE, FALSE, PHONECAM_EVENT_NAME);
+    phonecam_free_sa(&ev_sa);
 
     if (fixed_w > 0 && fixed_h > 0) {
         printf("PhoneCam receiver writing %dx%d YUV420 -> Virtual Camera 'PhoneCam'\n", fixed_w, fixed_h);
@@ -612,8 +632,12 @@ int main(int argc, char **argv) {
             Sleep(1000);
             continue;
         }
-        const char *req = "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        if (sock_write_exact(sock, req, strlen(req)) < 0 || skip_http_headers(sock) < 0) {
+        char req[512];
+        int req_n = snprintf(req, sizeof(req),
+                             "GET /stream HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                             host, port);
+        if (req_n <= 0 || (size_t)req_n >= sizeof(req) ||
+            sock_write_exact(sock, req, (size_t)req_n) < 0 || skip_http_headers(sock) < 0) {
             closesocket(sock);
             Sleep(1000);
             continue;
@@ -635,6 +659,7 @@ int main(int argc, char **argv) {
             int is_h264 = (hdr[14] & 2) ? 1 : 0;
 
             if (len == 0 || len > 16u * 1024u * 1024u) break;
+            if (in_w == 0 || in_h == 0 || in_w > PHONECAM_MAX_W || in_h > PHONECAM_MAX_H) break;
             if (len > payload_cap) {
                 uint8_t *nb = (uint8_t *)realloc(payload, len);
                 if (!nb) break;

@@ -68,6 +68,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    /* Harden DLL search order against current-directory hijacking. */
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     HANDLE hMutex = CreateMutexW(NULL, TRUE, kServiceMutexName);
     if (!hMutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -86,7 +89,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     EnsureAutoStartEntry(exe_path);
 
     wchar_t dir[MAX_PATH] = {0};
-    wcscpy(dir, exe_path);
+    wcsncpy(dir, exe_path, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = L'\0';
     wchar_t *slash = wcsrchr(dir, L'\\');
     if (slash) *slash = L'\0';
 
@@ -108,9 +112,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     for (;;) {
+        /* Use RemoteSigned rather than Bypass to avoid unnecessary policy-override flags. */
         wchar_t cmd[2048];
         _snwprintf(cmd, 2048,
-                   L"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%ls\" -Service",
+                   L"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File \"%ls\" -Service",
                    start_ps1);
         cmd[2047] = L'\0';
 

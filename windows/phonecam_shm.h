@@ -54,25 +54,62 @@ static inline void phonecam_memory_barrier(void) {
 }
 
 static inline uint8_t *phonecam_shm_slot(PhoneCamShmHeader *hdr, uint32_t slot_idx) {
-    return ((uint8_t *)hdr) + hdr->header_bytes + (size_t)(slot_idx & 1u) * (size_t)hdr->slot_bytes;
+    return ((uint8_t *)hdr) + PHONECAM_HEADER_SIZE + (size_t)(slot_idx & 1u) * (size_t)PHONECAM_SLOT_BYTES;
+}
+
+static inline BOOL phonecam_shm_header_valid(const PhoneCamShmHeader *hdr) {
+    return hdr != NULL &&
+           hdr->magic == PHONECAM_SHM_MAGIC &&
+           hdr->version == PHONECAM_SHM_VERSION &&
+           hdr->header_bytes == PHONECAM_HEADER_SIZE &&
+           hdr->slot_bytes == PHONECAM_SLOT_BYTES;
 }
 
 /*
- * Builds a permissive SECURITY_ATTRIBUTES granting read/write/sync access to
- * World (Everyone) and ALL APPLICATION PACKAGES (AC) so sandboxed capture
- * processes (Chrome/Edge/Discord/Store apps) can map the receiver's shared memory.
+ * Builds a least-privilege SECURITY_ATTRIBUTES for the current user's objects:
+ * - SYSTEM (SY) and the current user SID get full control (GA).
+ * - ALL APPLICATION PACKAGES (AC) get only read/sync access (never write/delete/DACL),
+ *   so sandboxed capture apps (Chrome/Edge/Discord/Store apps) can read frames safely
+ *   without being able to tamper with shared memory headers or video data.
  */
-static inline BOOL phonecam_create_permissive_sa(SECURITY_ATTRIBUTES *sa) {
+static inline BOOL phonecam_create_user_sa(SECURITY_ATTRIBUTES *sa, BOOL is_event) {
     if (!sa) return FALSE;
     sa->nLength = sizeof(SECURITY_ATTRIBUTES);
     sa->lpSecurityDescriptor = NULL;
     sa->bInheritHandle = FALSE;
-    return ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:(A;;GA;;;WD)(A;;GA;;;AC)",
-        SDDL_REVISION_1,
-        &sa->lpSecurityDescriptor,
-        NULL
-    );
+
+    HANDLE hToken = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return FALSE;
+    }
+
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, NULL, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    TOKEN_USER *tu = (TOKEN_USER *)LocalAlloc(LPTR, needed);
+    if (!tu) {
+        CloseHandle(hToken);
+        return FALSE;
+    }
+    BOOL ok = FALSE;
+    LPWSTR sid_str = NULL;
+    if (GetTokenInformation(hToken, TokenUser, tu, needed, &needed) &&
+        ConvertSidToStringSidW(tu->User.Sid, &sid_str) && sid_str) {
+        wchar_t sddl[256];
+        /* For events: SYNCHRONIZE (0x00100000). For file mapping: FILE_GENERIC_READ (FR). */
+        const wchar_t *ac_rights = is_event ? L"0x00100000" : L"FR";
+        _snwprintf(sddl, 256, L"D:(A;;GA;;;SY)(A;;GA;;;%ls)(A;;%ls;;;AC)", sid_str, ac_rights);
+        sddl[255] = L'\0';
+        ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, &sa->lpSecurityDescriptor, NULL);
+    }
+    if (sid_str) LocalFree(sid_str);
+    LocalFree(tu);
+    CloseHandle(hToken);
+    return ok;
 }
 
 static inline void phonecam_free_sa(SECURITY_ATTRIBUTES *sa) {

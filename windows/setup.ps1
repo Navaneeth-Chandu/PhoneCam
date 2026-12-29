@@ -150,10 +150,16 @@ if (Test-IsAdmin) {
     Invoke-Expression $regScript
 } else {
     Write-Host "Requesting Administrator approval to install and register PhoneCamFilter.dll..."
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($regScript))
-    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded -Verb RunAs -Wait -PassThru
-    if ($proc.ExitCode -ne 0) {
-        throw "Virtual camera registration failed with exit code $($proc.ExitCode)."
+    # Write a plain temporary script instead of passing Base64 -EncodedCommand (avoids AV heuristics).
+    $tmpScript = Join-Path $env:TEMP ("phonecam-reg-" + [guid]::NewGuid().ToString("N") + ".ps1")
+    Set-Content -Path $tmpScript -Value $regScript -Encoding UTF8
+    try {
+        $proc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "`"$tmpScript`"" -Verb RunAs -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+            throw "Virtual camera registration failed with exit code $($proc.ExitCode)."
+        }
+    } finally {
+        Remove-Item -Path $tmpScript -Force -ErrorAction SilentlyContinue
     }
 }
 
