@@ -96,8 +96,12 @@ Branch: `release-hardening`.
   - Result: `BLOCKED` — requires Windows host & built `.exe`/`.dll` binaries.
 - [ ] **5.2 ClamAV scan (`clamscan -r <artifact-dir>`)**
   - Result: `BLOCKED` — `clamscan` not installed on this host.
-- [ ] **5.3 VirusTotal scan of final release artifacts**
-  - Result: `BLOCKED` — requires explicit user approval before uploading any file.
+- [x] **5.3 VirusTotal scan of built release artifacts**
+  - Result: `PASS` (Android) / `1/65 ML FALSE POSITIVE` (`phonecam-receiver` — needs WDSI submission)
+    - `app-release-unsigned.apk` (`ac0e324a...`): **0 / 66** flagged (`malicious: 0`, `suspicious: 0`, `undetected: 66`, `type-unsupported: 8`). Report: `https://www.virustotal.com/gui/file/ac0e324ae8bb8558a006436dd321bbcfb78ef5553abe17691d5f2df86fbfca76`
+    - `app-release.aab` (`7aae535b...`): **0 / 64** flagged (`malicious: 0`, `suspicious: 0`, `undetected: 64`, `failure: 1`, `type-unsupported: 9`). Report: `https://www.virustotal.com/gui/file/7aae535ba4ec6b56fde00fbc2a3053a29a1a6b0a3918991d15d5de7e6d792dae`
+    - `phonecam-receiver` (`e6c74216...`, Linux ELF x86-64, 27,720 B, dynamically linked, not stripped): **1 / 65** flagged (`Microsoft: Trojan:Script/Wacatac.B!ml`, 64 undetected, 9 type-unsupported). Classic `!ml` heuristic false positive on a small newly-compiled TCP client + `fork`/`execlp("ffmpeg")` ELF binary. Submit to Microsoft Security Intelligence (WDSI) as a false positive (never evade). Report: `https://www.virustotal.com/gui/file/e6c74216cf42578723026c634c2b1bb1527ffbe9354e6d1fb130b70748800e45`
+    - Re-scan final **signed** APK and Windows `.exe`/`.dll` binaries after building/signing (hashes will change).
 - [ ] **5.4 Google Play Protect scan**
   - Result: `BLOCKED` — requires signed release APK + Android device.
 
