@@ -210,23 +210,22 @@ static int start_decoder(decoder_t *dec, int v4l2_fd, int out_w, int out_h,
     stop_decoder(dec);
 
     char vf[512] = "";
-    if (rot == 90) strcat(vf, "transpose=1,");
-    else if (rot == 180) strcat(vf, "hflip,vflip,");
-    else if (rot == 270) strcat(vf, "transpose=2,");
-    if (mirror) strcat(vf, "hflip,");
+    size_t vf_len = 0;
+    if (rot == 90) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "transpose=1,");
+    else if (rot == 180) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "hflip,vflip,");
+    else if (rot == 270) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "transpose=2,");
+    if (mirror && vf_len < sizeof(vf)) vf_len += (size_t)snprintf(vf + vf_len, sizeof(vf) - vf_len, "hflip,");
 
     int eff_w = (rot == 90 || rot == 270) ? in_h : in_w;
     int eff_h = (rot == 90 || rot == 270) ? in_w : in_h;
     int need_vf = (rot != 0 || mirror != 0 || eff_w != out_w || eff_h != out_h);
-    if (eff_w != out_w || eff_h != out_h) {
-        char tail[256];
-        snprintf(tail, sizeof(tail),
+    if ((eff_w != out_w || eff_h != out_h) && vf_len < sizeof(vf)) {
+        snprintf(vf + vf_len, sizeof(vf) - vf_len,
                  "scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
                  "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
                  out_w, out_h, out_w, out_h);
-        strcat(vf, tail);
-    } else if (need_vf) {
-        strcat(vf, "format=yuv420p");
+    } else if (need_vf && vf_len < sizeof(vf)) {
+        snprintf(vf + vf_len, sizeof(vf) - vf_len, "format=yuv420p");
     }
 
     int pipe_in[2];
@@ -336,8 +335,13 @@ static int connect_tcp(const char *host, int port) {
 static void request_sync_frame(const char *host, int port) {
     int s = connect_tcp(host, port);
     if (s < 0) return;
-    const char *req = "GET /cmd?sync=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    (void)write_exact(s, req, strlen(req));
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "GET /cmd?sync=1 HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                     host, port);
+    if (n > 0 && (size_t)n < sizeof(req)) {
+        (void)write_exact(s, req, (size_t)n);
+    }
     close(s);
 }
 
@@ -423,6 +427,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (port < 1 || port > 65535) {
+        fprintf(stderr, "Invalid port: %d (must be 1-65535)\n", port);
+        return 1;
+    }
+
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -459,8 +468,12 @@ int main(int argc, char **argv) {
             sleep(1);
             continue;
         }
-        const char *req = "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        if (write_exact(sock, req, strlen(req)) < 0 || skip_http_headers(sock) < 0) {
+        char req[512];
+        int req_n = snprintf(req, sizeof(req),
+                             "GET /stream HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+                             host, port);
+        if (req_n <= 0 || (size_t)req_n >= sizeof(req) ||
+            write_exact(sock, req, (size_t)req_n) < 0 || skip_http_headers(sock) < 0) {
             close(sock);
             sleep(1);
             continue;
@@ -483,6 +496,7 @@ int main(int argc, char **argv) {
             int is_h264 = (hdr[14] & 2) ? 1 : 0;
 
             if (len == 0 || len > 16 * 1024 * 1024) break;
+            if (in_w == 0 || in_h == 0 || in_w > 4096 || in_h > 3072) break;
             if (len > payload_cap) {
                 uint8_t *nb = realloc(payload, len);
                 if (!nb) break;
